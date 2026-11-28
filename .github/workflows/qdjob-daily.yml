@@ -4,20 +4,32 @@ name: QDjob Daily
 # 配置 - 直接修改此处即可
 # ============================================================
 env:
-  QDJOB_REPO:        qdjob/QDjob  # 发布主仓库不用改
-  QDJOB_ASSET:       QDjob_linux_amd64.zip  # 引用资源的名称不用更改
-  DATA_REPO:         cainwy/QDjob-Data  # 修改为你自己的数据仓库，确保仓库存在且有写入权限
-  GIT_USER:          github-actions[bot]  # 修改为你自己的 GitHub 用户名或保留默认
-  GIT_EMAIL:         github-actions[bot]@users.noreply.github.com  # 修改为你自己的 GitHub 邮箱或保留默认
+  QDJOB_REPO:        qdjob/QDjob
+  QDJOB_ASSET:       QDjob_linux_amd64.zip
+  DATA_REPO:         cainwy/QDjob-Data
+  GIT_USER:          github-actions[bot]
+  GIT_EMAIL:         github-actions[bot]@users.noreply.github.com
+  TZ:                Asia/Shanghai  # 业务日期、QDjob 日志与周日判断
+  LEGACY_LOG_TZ:     UTC            # 未标注来源时区的历史日志
 
 on:
   schedule:
-    - cron: '44 1 * * *'
-      timezone: 'Asia/Shanghai'
+    # UTC 16:17 = 次日北京时间 00:17；与运行环境 TZ 相互独立
+    - cron: '17 16 * * *'
   workflow_dispatch:
+
+# 避免两个运行同时读取、发送和覆盖私有数据仓库中的通知标记
+concurrency:
+  group: qdjob-daily-data
+  cancel-in-progress: false
+  queue: max
 
 permissions:
   contents: write
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   run:
@@ -38,35 +50,41 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Verify runtime timezone
+        run: |
+          date '+Runner time: %Y-%m-%d %H:%M:%S %z %Z'
+          date -u '+UTC time: %Y-%m-%d %H:%M:%S %z %Z'
+          python3 -c 'from datetime import datetime; from zoneinfo import ZoneInfo; import os; assert datetime.now().astimezone().utcoffset() == datetime.now(ZoneInfo(os.environ["TZ"])).utcoffset()'
+
       - name: Get latest release and check version
         id: release
         run: |
-          RESPONSE=$(curl -sL "https://api.github.com/repos/${{ env.QDJOB_REPO }}/releases/latest")
+          RESPONSE=$(curl -fsSL "https://api.github.com/repos/${{ env.QDJOB_REPO }}/releases/latest")
           TAG=$(echo "$RESPONSE" | jq -r '.tag_name // empty')
           if [ -z "$TAG" ] || [ "$TAG" = "null" ]; then
-            echo "valid=false" >> $GITHUB_OUTPUT
-            exit 0
+            echo "valid=false" >> "$GITHUB_OUTPUT"
+            exit 1
           fi
           DOWNLOAD_URL=$(echo "$RESPONSE" | jq -r --arg name "${{ env.QDJOB_ASSET }}" '.assets[] | select(.name==$name) | .browser_download_url')
           if [ -z "$DOWNLOAD_URL" ] || [ "$DOWNLOAD_URL" = "null" ]; then
-            echo "valid=false" >> $GITHUB_OUTPUT
-            exit 0
+            echo "valid=false" >> "$GITHUB_OUTPUT"
+            exit 1
           fi
-          echo "valid=true" >> $GITHUB_OUTPUT
-          echo "tag=$TAG" >> $GITHUB_OUTPUT
-          echo "download_url=$DOWNLOAD_URL" >> $GITHUB_OUTPUT
+          echo "valid=true" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "download_url=$DOWNLOAD_URL" >> "$GITHUB_OUTPUT"
 
           CURRENT=$(cat .qdjob_version 2>/dev/null | tr -d '[:space:]' || echo "none")
-          if [ "$CURRENT" = "$TAG" ] && git ls-remote --heads origin "$TAG" | grep -q "$TAG"; then
-            echo "need_download=false" >> $GITHUB_OUTPUT
+          if [ "$CURRENT" = "$TAG" ] && git ls-remote --exit-code --heads origin "refs/heads/$TAG" >/dev/null; then
+            echo "need_download=false" >> "$GITHUB_OUTPUT"
           else
-            echo "need_download=true" >> $GITHUB_OUTPUT
+            echo "need_download=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Download QDjob from release (new version)
         if: steps.release.outputs.need_download == 'true'
         run: |
-          curl -sL -o /tmp/qdjob.zip "${{ steps.release.outputs.download_url }}"
+          curl -fsSL -o /tmp/qdjob.zip "${{ steps.release.outputs.download_url }}"
           rm -rf /tmp/qdjob
           unzip -o /tmp/qdjob.zip -d /tmp/qdjob
           chmod +x /tmp/qdjob/QDjob
@@ -75,15 +93,15 @@ jobs:
         if: steps.release.outputs.need_download == 'false' && steps.release.outputs.valid == 'true'
         run: |
           VERSION=$(cat .qdjob_version | tr -d '[:space:]')
-          if git ls-remote --heads origin "$VERSION" | grep -q "$VERSION"; then
-            git fetch origin "$VERSION"
+          if git ls-remote --exit-code --heads origin "refs/heads/$VERSION" >/dev/null; then
+            git fetch origin "refs/heads/$VERSION:refs/remotes/origin/$VERSION"
             rm -rf /tmp/qdjob
             mkdir -p /tmp/qdjob
             git archive "origin/$VERSION" | tar -x -C /tmp/qdjob/
             chmod +x /tmp/qdjob/QDjob
           else
             echo "Version branch $VERSION not found, downloading from release"
-            curl -sL -o /tmp/qdjob.zip "${{ steps.release.outputs.download_url }}"
+            curl -fsSL -o /tmp/qdjob.zip "${{ steps.release.outputs.download_url }}"
             rm -rf /tmp/qdjob
             unzip -o /tmp/qdjob.zip -d /tmp/qdjob
             chmod +x /tmp/qdjob/QDjob
@@ -107,8 +125,7 @@ jobs:
           git fetch --prune
           OLD=$(git branch -r --list 'origin/QDjob_v*' | sed 's|origin/||' | sort -V | head -n -5)
           if [ -n "$OLD" ]; then
-            echo "Deleting old branches: $OLD"
-            echo "$OLD" | while read branch; do
+            echo "$OLD" | while IFS= read -r branch; do
               git push origin --delete "$branch"
             done
           fi
@@ -130,11 +147,10 @@ jobs:
       - name: Ensure main branch
         if: always() && steps.release.outputs.need_download == 'true'
         run: |
-          git checkout main 2>/dev/null || true
-          git reset --hard origin/main 2>/dev/null || true
+          git checkout main
 
       # ============================================================
-      # Phase 2 — 执行
+      # Phase 2 — 执行：历史日志留在私有数据克隆目录，新日志单独生成
       # ============================================================
 
       - name: Prepare temp directory for execution
@@ -145,23 +161,55 @@ jobs:
           cp -r /tmp/qdjob/* /tmp/qdjob-run/
 
       - name: Clone data repository into temp directory
+        id: data
         if: steps.release.outputs.valid == 'true'
         env:
           DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
         run: |
           rm -rf /tmp/qdjob-data
           git clone "https://${DATA_REPO_TOKEN}@github.com/${{ env.DATA_REPO }}.git" /tmp/qdjob-data
-          cp -r /tmp/qdjob-data/* /tmp/qdjob-run/ 2>/dev/null || true
+          # 仅复制程序所需的配置和数据；历史日志留在私有克隆目录。
+          shopt -s dotglob nullglob
+          for entry in /tmp/qdjob-data/*; do
+            case "$(basename "$entry")" in .git|logs) continue ;; esac
+            cp -a "$entry" /tmp/qdjob-run/
+          done
+          # 不让旧 UTC 日志进入北京时间运行中的轮转文件。
+          rm -f /tmp/qdjob-run/logs/qidian.log /tmp/qdjob-run/logs/qidian.log.*
+          mkdir -p /tmp/qdjob-run/logs
 
       - name: Run QDjob
-        if: steps.release.outputs.valid == 'true'
+        id: qdjob
+        if: steps.data.outcome == 'success'
         run: |
           cd /tmp/qdjob-run
           ./QDjob > /dev/null 2>&1
 
+      - name: Archive fresh logs with timezone provenance
+        id: archive
+        if: ${{ !cancelled() && steps.data.outcome == 'success' && steps.qdjob.outcome != 'skipped' }}
+        run: |
+          python3 archive_logs.py /tmp/qdjob-run/logs /tmp/qdjob-data/logs/qidian.log \
+            --timezone "$TZ" --run-id "${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+      - name: Persist raw logs before notification
+        id: persist
+        if: ${{ !cancelled() && steps.data.outcome == 'success' && steps.qdjob.outcome != 'skipped' }}
+        run: |
+          cd /tmp/qdjob-data
+          if [ ! -d logs ]; then
+            exit 0
+          fi
+          git config user.name "${{ env.GIT_USER }}"
+          git config user.email "${{ env.GIT_EMAIL }}"
+          git add -- logs/
+          if ! git diff --cached --quiet; then
+            git commit -m "Archive logs $(date +%Y-%m-%d)"
+            git push
+          fi
 
       - name: Extract logs and notify via Telegram/Email
-        if: always()
+        if: ${{ !cancelled() && steps.archive.outcome == 'success' && steps.persist.outcome == 'success' }}
         env:
           BOTTOKEN: ${{ secrets.BOTTOKEN }}
           CHATID: ${{ secrets.CHATID }}
@@ -169,38 +217,21 @@ jobs:
           SMTP_PASSWORD: ${{ secrets.SMTPPASSWORD }}
           EMAIL_TO: ${{ secrets.EMAILTO }}
         run: |
-          LOG_DATE=$(grep "QDjob程序启动" /tmp/qdjob-run/logs/qidian.log \
-                 | tail -n1 \
-                 | grep -oE '^[0-9]{4}-[0-9]{2}-[0-9]{2}')
-          echo "Log date: $LOG_DATE"
-          python extract_logs.py /tmp/qdjob-run/logs/qidian.log \
-            --date "$LOG_DATE" \
-            --send \
-            --bot-token "$BOTTOKEN" \
-            --chat-id "$CHATID" \
-            --alert-email \
-            --smtp-user "$SMTP_USER" \
-            --smtp-password "$SMTP_PASSWORD" \
-            --email-to "$EMAIL_TO"
-      
-      - name: Push logs to data repository
-        if: always()
-        env:
-          DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
+          # 不按 UTC 或当前日期截断；所有尚未成功通知的实例均可补发。
+          python3 extract_logs.py /tmp/qdjob-data/logs/qidian.log \
+            --log-timezone "$LEGACY_LOG_TZ" --send --alert-email
+
+      - name: Push notification markers to data repository
+        if: ${{ !cancelled() && steps.archive.outcome == 'success' && steps.persist.outcome == 'success' }}
         run: |
-          if [ -d /tmp/qdjob-run/logs ]; then
-            rm -rf /tmp/qdjob-data-push
-            git clone "https://${DATA_REPO_TOKEN}@github.com/${{ env.DATA_REPO }}.git" /tmp/qdjob-data-push
-            cp -r /tmp/qdjob-run/logs /tmp/qdjob-data-push/
-            cd /tmp/qdjob-data-push
-            git config user.name "${{ env.GIT_USER }}"
-            git config user.email "${{ env.GIT_EMAIL }}"
-            git add .
-            git commit -m "Update logs $(date +%Y-%m-%d)" 2>/dev/null || true
+          # 即使某渠道通知失败，也提交已成功渠道标记；不强制推送私有数据。
+          cd /tmp/qdjob-data
+          git add -- logs/
+          if ! git diff --cached --quiet; then
+            git commit -m "Update notification markers $(date +%Y-%m-%d)"
             git push
           fi
 
-      
   workflow-keepalive:
     if: github.event_name == 'schedule'
     runs-on: ubuntu-latest

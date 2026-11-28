@@ -1,409 +1,337 @@
 #!/usr/bin/env python3
-"""
-提取 QDjob 日志摘要并推送 Telegram（支持仅今日过滤）
-用法：
-    python extract_logs.py <log_file> [--today-only] [--date YYYY-MM-DD] [--send] [--bot-token TOKEN] [--chat-id CHAT_ID]
-"""
+"""QDjob log summaries. Untagged historical logs default to UTC; output dates are Beijing dates."""
+import argparse
 import json
 import os
 import re
-import sys
-import argparse
-from datetime import datetime, timedelta
-from typing import List, Dict, Optional, Tuple
-import requests
 import smtplib
-from email.mime.text import MIMEText
-from email.header import Header
-NOTIFIED_MARKER = '[NOTIFIED]'
-# 任务列表
-TASKS = [
-    "每周自动兑换章节卡",
-    "签到任务",
-    "激励碎片任务",
-    "章节卡任务",
-    "游戏中心任务",
-    "每日抽奖任务",
-    "章节卡信息推送"
-]
+import ssl
+import sys
+import tempfile
+from datetime import date, datetime, timezone
+from email.message import EmailMessage
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+from zoneinfo import ZoneInfo
+
+BEIJING = ZoneInfo('Asia/Shanghai')
+TASKS = ["每周自动兑换章节卡", "签到任务", "激励碎片任务", "章节卡任务",
+         "游戏中心任务", "每日抽奖任务", "章节卡信息推送"]
+KNOWN_TASKS = set(TASKS) | {'广告加点任务', '天降福利任务', '阅读时长上报'}
+PREFIX = re.compile(r'^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3}) - Qidian - [A-Z]+ - (.*)$')
+BOUNDARY = re.compile(r'^# QDJOB_RUN timezone=([^ ]+) id=([^ ]+)$')
+START = 'QDjob程序启动'
+LEGACY = '[NOTIFIED]'
+CHANNEL_MARKERS = {'tg': '[NOTIFIED:TG]', 'email': '[NOTIFIED:EMAIL]'}
+
 
 def get_beijing_date():
-    """获取当前北京时间日期"""
-    utc_now = datetime.utcnow()
-    beijing_now = utc_now + timedelta(hours=8)
-    return beijing_now.date()
+    return datetime.now(BEIJING).date()
 
-def parse_timestamp(line: str) -> Optional[datetime]:
-    match = re.match(r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d{3}', line)
-    if match:
-        return datetime.strptime(match.group(1), '%Y-%m-%d %H:%M:%S')
-    return None
 
-def extract_username(line: str) -> Optional[str]:
-    match = re.search(r'用户\s*\[([^\]]+)\]', line)
-    return match.group(1) if match else None
-
-def extract_task_status(line: str) -> Optional[Tuple[str, str, str]]:
-    match = re.search(r'任务\[([^\]]+)\]执行(完成|失败)(?::\s*(.*))?', line)
-    if match:
-        task = match.group(1)
-        status = '成功' if match.group(2) == '完成' else '失败'
-        reason = match.group(3).strip() if match.group(3) else ''
-        return (task, status, reason)
-    match2 = re.search(r'任务\[([^\]]+)\]因验证码(?:中断|失败):\s*(.*)', line)
-    if match2:
-        return (match2.group(1), '失败', f'因验证码: {match2.group(2).strip()}')
-    match3 = re.search(r'任务\[([^\]]+)\]因未登录(?:强行停止所有任务|中断|失败):\s*(.*)', line)
-    if match3:
-        return (match3.group(1), '失败', f'因未登录: {match3.group(2).strip()}')
+def parse_timestamp(line, source_tz=timezone.utc):
+    m = PREFIX.match(line)
+    if m:
+        return datetime.strptime(m[1], '%Y-%m-%d %H:%M:%S,%f').replace(tzinfo=source_tz)
     return None
 
 
-def extract_chapter_info(lines: List[str], start_idx: int) -> Dict[str, str]:
-    info = {}
-    for i in range(start_idx, len(lines)):
-        line = lines[i]
-        bal = re.search(r'章节卡余额:\s*([^\s]+)\s*\(共(\d+)张\)', line)
-        if bal:
-            info['balance'] = bal.group(0).strip()
-        exp = re.search(r'最快过期:\s*(.*?)(?=\s*$|, 过期时间)', line)
-        if exp:
-            full = re.search(r'最快过期:\s*[^,]+,?\s*过期时间:\s*[\d\-:\s]+', line)
-            info['expire'] = full.group(0).strip() if full else exp.group(0).strip()
-        if 'balance' in info and 'expire' in info:
-            break
-    return info
+def bj_text(ts):
+    return ts.astimezone(BEIJING).strftime('%Y-%m-%d %H:%M:%S') + ' (北京时间)'
 
-def parse_log_file(file_path: str, filter_date=None) -> List[Dict]:
-    with open(file_path, 'r', encoding='utf-8') as f:
-        lines = f.readlines()
 
+def atomic_write(path, content):
+    """Replace the file atomically, including when inserting notification markers."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f'.{path.name}.', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='') as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def read_text(path):
+    with open(path, encoding='utf-8', newline='') as f:
+        return f.read()
+
+
+def is_start(line):
+    m = PREFIX.match(line)
+    return bool(m and m[2].startswith(START))
+
+
+def split_instances(text, legacy_tz='UTC'):
+    """Split by actual startup and explicit run boundaries, never by calendar day."""
+    zone = ZoneInfo(legacy_tz)
     instances = []
-    i = 0
-    while i < len(lines):
-        line = lines[i]
-        if 'QDjob程序启动' in line:
-            start_time = parse_timestamp(line)
-            if not start_time:
-                i += 1
-                continue
-
-            # 如果设置了日期过滤且当前实例不是目标日期，跳过但继续扫描（因为后面可能还有）
-            if filter_date is not None and start_time.date() != filter_date:
-                # 仍需跳过该实例的所有行
-                j = i + 1
-                while j < len(lines) and 'QDjob程序启动' not in lines[j]:
-                    j += 1
-                i = j
-                continue
-
-            # 收集该实例的所有行
-            instance_lines = []
-            j = i
-            while j < len(lines):
-                if j > i and 'QDjob程序启动' in lines[j]:
-                    break
-                instance_lines.append(lines[j])
-                j += 1
-            i = j
-            notified = any(NOTIFIED_MARKER in l for l in instance_lines)
-            # 提取用户名
-            username = None
-            for l in instance_lines:
-                username = extract_username(l)
-                if username:
-                    break
-
-            # 解析任务状态
-            tasks_status = {task: None for task in TASKS}
-            for l in instance_lines:
-                status_info = extract_task_status(l)
-                if status_info:
-                    task, status, reason = status_info
-                    if task in tasks_status:
-                        tasks_status[task] = {'status': status, 'reason': reason}
-            login_failed = False
-            for l in instance_lines:
-                if '登录已失效' in l or '因未登录强行停止' in l:
-                    login_failed = True
-                    break
-
-            if login_failed:
-                for task in TASKS:
-                    if tasks_status[task] is None:
-                        tasks_status[task] = {'status': '失败', 'reason': '未登录中断（未执行）'}
-
-            # 章节卡信息
-            chapter_balance = ''
-            chapter_expire = ''
-            for idx, l in enumerate(instance_lines):
-                if '任务[章节卡信息推送]执行完成' in l:
-                    info = extract_chapter_info(instance_lines, idx)
-                    chapter_balance = info.get('balance', '')
-                    chapter_expire = info.get('expire', '')
-                    break
-
-            # 结束时间
-            end_time = None
-            for l in reversed(instance_lines):
-                ts = parse_timestamp(l)
-                if ts:
-                    end_time = ts
-                    break
-            if end_time is None:
-                end_time = start_time
-
-            duration = end_time - start_time
-
-            summary = {
-                'start_time': start_time,
-                'username': username or 'unknown',
-                'tasks': tasks_status,
-                'chapter_balance': chapter_balance,
-                'chapter_expire': chapter_expire,
-                'end_time': end_time,
-                'duration': duration,
-                'notified': notified, 
-            }
-            instances.append(summary)
-        else:
-            i += 1
-
+    current = None
+    for idx, line in enumerate(text.splitlines(keepends=True)):
+        boundary = BOUNDARY.fullmatch(line.rstrip('\r\n'))
+        if boundary:
+            current = None
+            zone = ZoneInfo(boundary[1])
+            continue
+        if is_start(line):
+            current = dict(index=len(instances), line_index=idx, raw_start=line,
+                           zone=zone, lines=[])
+            instances.append(current)
+        if current is not None:
+            current['lines'].append(line)
     return instances
 
-def format_summary(summary: Dict) -> str:
-    start = summary['start_time'].strftime('%Y-%m-%d %H:%M:%S')
-    duration_sec = summary['duration'].total_seconds()
-    hours, rem = divmod(duration_sec, 3600)
-    minutes, seconds = divmod(rem, 60)
-    duration_str = f"{int(hours)}h{int(minutes):02d}m{int(seconds):02d}s" if hours else f"{int(minutes)}m{int(seconds):02d}s"
 
-    lines = [
-        f"📅 运行时间: {start}",
-        f"👤 用户: {summary['username']}",
-        f"⏱️ 总耗时: {duration_str}",
-        "📋 任务执行结果:"
-    ]
+def new_user(username):
+    return dict(username=username, tasks=dict.fromkeys(TASKS), chapter_balance='',
+                chapter_expire='', login_failed=False)
 
-    for task in TASKS:
-        info = summary['tasks'].get(task)
-        if info is None:
-            lines.append(f"  • {task}: ⚪ 未执行")
-        elif info['status'] == '成功':
-            lines.append(f"  • {task}: ✅ 成功")
+
+def parse_user_lines(lines, zone):
+    """Keep each user's task results separate and keep only final task outcomes."""
+    users = {}
+    user = None
+    active_task = None
+    captcha_seen = False
+    for line in lines:
+        m = PREFIX.match(line)
+        msg = m[2] if m else line.strip()
+        if msg.startswith((LEGACY, *CHANNEL_MARKERS.values())):
+            continue
+        name = re.search(r'^开始处理用户:\s*(.+)$', msg)
+        if name:
+            user = users.setdefault(name[1].strip(), new_user(name[1].strip()))
+            active_task, captcha_seen = None, False
+            continue
+        # Older logs can lack the explicit user-start line. The first user tag is a fallback.
+        if user is None:
+            name = re.search(r'用户\s*\[([^\]]+)\]', msg)
+            if name:
+                user = users.setdefault(name[1], new_user(name[1]))
+            else:
+                continue
+        task_start = re.match(r'开始执行任务:\s*(.+)', msg)
+        if task_start:
+            active_task, captcha_seen = task_start[1].strip(), False
+        if active_task and ('验证码' in msg) and ('失败' in msg or '跳过验证码处理' in msg):
+            captcha_seen = True
+        if ('登录已失效' in msg or '因未登录强行停止' in msg
+                or re.fullmatch(r'用户\s*\[[^\]]+\]未登录', msg)
+                or '刷新cookies后福利中心仍登录失效' in msg):
+            user['login_failed'] = True
+        result = re.match(r'任务\[([^\]]+)\]执行(完成|失败|异常)(.*)', msg)
+        special = re.match(r'任务\[([^\]]+)\](因验证码(?:中断|失败)|因未登录(?:强行停止所有任务|中断|失败)|主动停止|返回格式错误|因接口超时终止)(.*)', msg)
+        if result and result[1] in KNOWN_TASKS:
+            task, state, reason = result[1], result[2], result[3].lstrip(':：，, ').strip()
+            if state != '完成' and task == active_task and captcha_seen and '验证码' not in reason:
+                reason = f'因验证码: {reason or "任务执行失败"}'
+            user['tasks'][task] = {'status': '成功' if state == '完成' else '失败', 'reason': reason}
+        elif special and special[1] in KNOWN_TASKS:
+            task, kind = special[1], special[2]
+            reason = special[3].lstrip(':：，, ').strip()
+            user['tasks'][task] = {'status': '失败', 'reason': f'{kind}: {reason}'.rstrip(': ')}
+        balance = re.search(r'章节卡余额:\s*[^\s]+\s*\(共\d+张\)', msg)
+        if balance:
+            user['chapter_balance'] = balance[0]
+        expire = re.search(r'(最快过期:\s*.*?,\s*过期时间:\s*)(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})', msg)
+        if expire:
+            ts = datetime.strptime(expire[2], '%Y-%m-%d %H:%M:%S').replace(tzinfo=zone)
+            user['chapter_expire'] = expire[1] + bj_text(ts)
+        if '当前账号没有章节卡' in msg:
+            user['chapter_balance'] = '当前账号没有章节卡'
+            user['chapter_expire'] = ''
+    if not users:
+        users['unknown'] = new_user('unknown')
+    for u in users.values():
+        if u['login_failed']:
+            for task in TASKS:
+                if u['tasks'][task] is None:
+                    u['tasks'][task] = {'status': '失败', 'reason': '未登录中断（未执行）'}
+    return list(users.values())
+
+
+def parse_log_file(file_path, filter_date=None, legacy_tz='UTC'):
+    result = []
+    for inst in split_instances(read_text(file_path), legacy_tz):
+        zone, lines = inst['zone'], inst['lines']
+        start = parse_timestamp(lines[0], zone)
+        if filter_date is not None and start.astimezone(BEIJING).date() != filter_date:
+            continue
+        channels = set()
+        end = start
+        for line in lines:
+            m = PREFIX.match(line)
+            if not m:
+                continue
+            msg = m[2]
+            if msg.startswith(LEGACY):
+                # Old marker cannot distinguish channels. Do not resend old history automatically.
+                channels.update(CHANNEL_MARKERS)
+                continue
+            marker = next((c for c, mark in CHANNEL_MARKERS.items() if msg.startswith(mark)), None)
+            if marker:
+                channels.add(marker)
+                continue
+            ts = parse_timestamp(line, zone)
+            if ts is not None:
+                end = ts
+        inst.update(start_time=start.astimezone(BEIJING), end_time=end.astimezone(BEIJING),
+                    duration=end.astimezone(timezone.utc) - start.astimezone(timezone.utc),
+                    channels=channels, users=parse_user_lines(lines, zone))
+        result.append(inst)
+    return result
+
+
+def format_summary(inst):
+    seconds = int(inst['duration'].total_seconds())
+    hours, rem = divmod(seconds, 3600)
+    minutes, sec = divmod(rem, 60)
+    duration = f'{hours}h{minutes:02d}m{sec:02d}s' if hours else f'{minutes}m{sec:02d}s'
+    lines = [f"📅 运行时间: {bj_text(inst['start_time'])}",
+             f"⏱️ 总耗时: {duration}"]
+    for u in inst['users']:
+        lines.extend([f"👤 用户: {u['username']}", '📋 任务执行结果:'])
+        for task, info in u['tasks'].items():
+            if info is None:
+                lines.append(f'  • {task}: ⚪ 未执行')
+            elif info['status'] == '成功':
+                lines.append(f'  • {task}: ✅ 成功')
+            else:
+                lines.append(f"  • {task}: ❌ 失败 ({info['reason'] or '未知原因'})")
+        if u['chapter_balance'] or u['chapter_expire']:
+            lines.append('📚 章节卡信息:')
+            lines.extend(f'  {s}' for s in (u['chapter_balance'], u['chapter_expire']) if s)
         else:
-            reason = info['reason'] if info['reason'] else '未知原因'
-            lines.append(f"  • {task}: ❌ 失败 ({reason})")
-
-    if summary['chapter_balance'] or summary['chapter_expire']:
-        lines.append("📚 章节卡信息:")
-        if summary['chapter_balance']:
-            lines.append(f"  {summary['chapter_balance']}")
-        if summary['chapter_expire']:
-            lines.append(f"  {summary['chapter_expire']}")
-    else:
-        lines.append("📚 章节卡信息: 无")
-
-    return "\n".join(lines)
-
-def send_telegram(text: str, bot_token: str, chat_id: str):
-    url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-    resp = requests.post(url, json={'chat_id': chat_id, 'text': text, 'parse_mode': 'HTML'})
-    resp.raise_for_status()
+            lines.append('📚 章节卡信息: 无')
+    return '\n'.join(lines)
 
 
+def alert_failures(inst):
+    failures = []
+    for u in inst['users']:
+        for task, info in u['tasks'].items():
+            if info and info['status'] == '失败' and any(k in info['reason'] for k in ('验证码', '未登录')):
+                failures.append(dict(time=bj_text(inst['start_time']), username=u['username'],
+                                     task=task, reason=info['reason']))
+    return failures
 
-def mark_notified_in_log(log_file: str, notified_instances: List[Dict]):
-    """
-    在日志文件中, 为每个已通知实例的 'QDjob程序启动' 行之后插入 [NOTIFIED] 标志位行.
 
-    参数条件:
-    - log_file: 日志文件路径, 必须存在且可读写
-    - notified_instances: 已通知实例列表, 每个实例必须含 'start_time' (datetime) 字段
-
-    实现要点:
-    - 通过 start_time 的秒级时间戳 + 'QDjob程序启动' 关键字精确匹配实例首行
-      (注: 同一秒启动多个实例的概率极低, 该匹配方式足够可靠)
-    - 已含 [NOTIFIED] 标志位的实例不重复插入 (检查首行的下一行)
-    - 原子写入: 先写 .tmp 临时文件再 os.replace, 避免中途崩溃损坏日志
-    - 标志位行沿用日志原格式, 不破坏 parse_log_file 的解析逻辑
-    """
-    if not notified_instances:
-        print("无需标记的实例.")
+def mark_notified(path, inst, channel, legacy_tz='UTC'):
+    """Match an instance by ordinal and exact raw startup line (including milliseconds)."""
+    text = read_text(path)
+    all_instances = split_instances(text, legacy_tz)
+    current = all_instances[inst['index']]
+    if current['raw_start'].rstrip('\r\n') != inst['raw_start'].rstrip('\r\n'):
+        raise RuntimeError('日志在通知期间发生变化，拒绝写入错误实例')
+    mark = CHANNEL_MARKERS[channel]
+    if any((m := PREFIX.match(l)) and m[2].startswith((LEGACY, mark)) for l in current['lines']):
         return
-
-    # 收集需要标记的实例起始时间戳 (秒级字符串, 用于匹配首行)
-    target_starts = set()
-    for inst in notified_instances:
-        target_starts.add(inst['start_time'].strftime('%Y-%m-%d %H:%M:%S'))
-
-    with open(log_file, 'r', encoding='utf-8') as f:
-        lines = f.readlines()
-
-    beijing_now = datetime.utcnow() + timedelta(hours=8)
-    notify_time_str = beijing_now.strftime('%Y-%m-%d %H:%M:%S')
-
-    new_lines = []
-    marked_count = 0
-    i = 0
-    while i < len(lines):
-        line = lines[i]
-        new_lines.append(line)  # 先保留当前行
-
-        # 检测是否为某个已通知实例的首行
-        # 条件: 行含 'QDjob程序启动' 且时间戳 (秒级) 在目标集合中
-        if 'QDjob程序启动' in line:
-            ts_match = re.match(r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})', line)
-            if ts_match and ts_match.group(1) in target_starts:
-                # 检查下一行是否已是 [NOTIFIED] 标志位 (避免重复插入)
-                next_line = lines[i + 1] if i + 1 < len(lines) else ''
-                if NOTIFIED_MARKER not in next_line:
-                    # 提取原首行的毫秒部分, 保持时间戳格式一致
-                    ms_match = re.match(r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},(\d{3})', line)
-                    ms = ms_match.group(1) if ms_match else '000'
-                    # 构造标志位行, 沿用日志原有格式
-                    marker = (f"{ts_match.group(1)},{ms} - Qidian - INFO - {NOTIFIED_MARKER} "
-                              f"此实例已通过 TG/Email 通知, 通知时间: {notify_time_str} (北京时间)\n")
-                    new_lines.append(marker)
-                    marked_count += 1
-        i += 1
-
-    # 原子写入: 临时文件 + os.replace
-    temp_file = log_file + '.tmp'
-    with open(temp_file, 'w', encoding='utf-8') as f:
-        f.writelines(new_lines)
-    os.replace(temp_file, log_file)
-    print(f"已在日志 {log_file} 中为 {marked_count} 个实例插入 [NOTIFIED] 标志位")
+    raw_ts = PREFIX.match(current['raw_start'])[1]
+    marker = f'{raw_ts} - Qidian - INFO - {mark} 通知服务已接受, 通知时间: {bj_text(datetime.now(BEIJING))}\n'
+    lines = text.splitlines(keepends=True)
+    pos = current['line_index']
+    if not lines[pos].endswith(('\n', '\r')):
+        lines[pos] += '\n'
+    lines.insert(pos + 1, marker)
+    atomic_write(path, ''.join(lines))
+    inst['channels'].add(channel)
 
 
-def send_email_alert(failed_tasks: List[Dict], smtp_host, smtp_port, smtp_user, smtp_password, email_from, email_to):
-    """
-    failed_tasks: 列表，每个元素包含 'time', 'username', 'task', 'reason'
-    """
-    if not failed_tasks:
-        return
-
-    subject = f"QDjob 验证码失败报警 - {datetime.now().strftime('%Y-%m-%d %H:%M')}"
-    body_lines = ["以下任务因验证码问题执行失败：\n"]
-    for item in failed_tasks:
-        body_lines.append(f"时间: {item['time']}")
-        body_lines.append(f"用户: {item['username']}")
-        body_lines.append(f"任务: {item['task']}")
-        body_lines.append(f"失败原因: {item['reason']}")
-        body_lines.append("")
-    body = "\n".join(body_lines)
-
-    msg = MIMEText(body, 'plain', 'utf-8')
-    msg['Subject'] = Header(subject, 'utf-8')
-    msg['From'] = email_from
-    msg['To'] = email_to
-
-    try:
-        # with smtplib.SMTP(smtp_host, smtp_port) as server:
-        with smtplib.SMTP_SSL(smtp_host) as server:
-            # server.starttls()
-            server.login(smtp_user, smtp_password)
-            server.sendmail(email_from, [email_to], msg.as_string())
-        print("邮件报警已发送。")
-    except Exception as e:
-        print(f"邮件发送失败: {e}")
-        
-def main():
-    parser = argparse.ArgumentParser(description='提取 QDjob 日志摘要并推送')
-    parser.add_argument('log_file', help='日志文件路径')
-    parser.add_argument('--today-only', action='store_true', help='只提取今天（北京时间）的日志')
-    parser.add_argument('--date', help='指定日期，格式 YYYY-MM-DD（覆盖 --today-only）')
-    parser.add_argument('--send', action='store_true', help='实际发送 Telegram 消息')
-    parser.add_argument('--bot-token', help='Telegram Bot Token（发送时必需）')
-    parser.add_argument('--chat-id', help='Telegram Chat ID（发送时必需）')
-    parser.add_argument('--alert-email', action='store_true', help='检测到验证码失败时发送邮件报警')
-    # parser.add_argument('--smtp-host', help='SMTP 服务器地址')
-    # parser.add_argument('--smtp-port', type=int, help='SMTP 端口')
-    parser.add_argument('--smtp-user', help='SMTP 用户名')
-    parser.add_argument('--smtp-password', help='SMTP 密码')
-    # parser.add_argument('--email-from', help='发件人邮箱')
-    parser.add_argument('--email-to', help='收件人邮箱')
-    parser.add_argument('--state-file', default='notified_state.json',
-                    help='状态文件路径，用于记录已通知实例')
-    args = parser.parse_args()
-    smtp_host = 'smtp.163.com'
-    smtp_port = 465
-    email_from = args.smtp_user
-
-    # 确定过滤日期
-    target_date = None
-    if args.date:
-        target_date = datetime.strptime(args.date, '%Y-%m-%d').date()
-    elif args.today_only:
-        target_date = get_beijing_date()
-
-    instances = parse_log_file(args.log_file, filter_date=target_date)
-    if not instances:
-        print("未找到任何匹配的日志实例。")
-        return
-    # ---------- 去重: 过滤掉日志中已标记 [NOTIFIED] 的实例 ----------
-    new_instances = [inst for inst in instances if not inst['notified']]
-    skipped_count = len(instances) - len(new_instances)
-    if skipped_count > 0:
-        print(f"跳过 {skipped_count} 个已通知实例 (日志中含 [NOTIFIED] 标志位).")
-    print(f"共 {len(instances)} 个匹配实例, 其中 {len(new_instances)} 个待通知.")
-
-    if not new_instances:
-        print("所有今日实例已通知，跳过。")
-        return
-
-    all_messages = []
-    for idx, inst in enumerate(new_instances, 1):
-        all_messages.append(f"--- 运行实例 #{idx} ---\n{format_summary(inst)}")
-
-    combined = "\n\n".join(all_messages)
-
-    # 收集所有验证码失败任务（跨实例）
-    captcha_failures = []
-    for inst in new_instances:
-        for task, info in inst['tasks'].items():
-            if info and info['status'] == '失败':
-                reason = info['reason']
-                if '验证码' in reason or '未登录' in reason:
-                    captcha_failures.append({
-                    'time': inst['start_time'].strftime('%Y-%m-%d %H:%M:%S'),
-                    'username': inst['username'],
-                    'task': task,
-                    'reason': reason
-                })
-    any_notify_attempted = False
-    # 发送邮件报警（如果启用且存在失败）
-    if args.alert_email and captcha_failures:
-        if not all([smtp_host, smtp_port, args.smtp_user, args.smtp_password, email_from, args.email_to]):
-            print("警告：邮件报警已启用但 SMTP 配置不完整，跳过邮件发送。")
-        else:
-            send_email_alert(captcha_failures, smtp_host, smtp_port,
-                             args.smtp_user, args.smtp_password,
-                             email_from, args.email_to)
-            any_notify_attempted = True
-
-    
-    if args.send:
-        if not args.bot_token or not args.chat_id:
-            print("错误：发送消息需要提供 --bot-token 和 --chat-id")
-            sys.exit(1)
+def send_telegram(text, bot_token, chat_id):
+    # Plain text avoids HTML errors caused by unescaped log content; split oversized summaries.
+    # 1800 Python characters also stays below 4096 UTF-16 units, including emoji.
+    for offset in range(0, len(text), 1800):
+        data = json.dumps({'chat_id': chat_id, 'text': text[offset:offset + 1800]}).encode()
+        req = Request(f'https://api.telegram.org/bot{bot_token}/sendMessage', data=data,
+                      headers={'Content-Type': 'application/json'}, method='POST')
         try:
-            send_telegram(combined, args.bot_token, args.chat_id)
-            print("消息已发送成功。")
-        except Exception as e:
-            print(f"发送失败: {e}")
-            sys.exit(1)
-        any_notify_attempted = True
-    else:
-        print(combined)
-        
+            with urlopen(req, timeout=30) as resp:
+                if not json.load(resp).get('ok'):
+                    raise RuntimeError('Telegram API 未确认发送成功')
+        except HTTPError as exc:
+            raise RuntimeError(f'Telegram HTTP {exc.code}') from None
+        except URLError:
+            raise RuntimeError('Telegram 网络请求失败') from None
 
-    # ---------- 写入日志标志位 ----------
-    # 仅在尝试过任一种通知后写入, 避免无通知时误标记
-    if any_notify_attempted:
-        mark_notified_in_log(args.log_file, new_instances)
-    else:
-        print("未启用任何通知方式, 不写入标志位.")
+
+def send_email_alert(failed_tasks, smtp_user, smtp_password, email_to):
+    msg = EmailMessage()
+    msg['Subject'] = f"QDjob 验证码/登录失败报警 - {bj_text(datetime.now(BEIJING))}"
+    msg['From'], msg['To'] = smtp_user, email_to
+    lines = ['以下任务因验证码或登录问题执行失败：']
+    for f in failed_tasks:
+        lines.extend(['', f"时间: {f['time']}", f"用户: {f['username']}",
+                      f"任务: {f['task']}", f"失败原因: {f['reason']}"])
+    msg.set_content('\n'.join(lines))
+    with smtplib.SMTP_SSL('smtp.163.com', 465, timeout=30, context=ssl.create_default_context()) as server:
+        server.login(smtp_user, smtp_password)
+        if server.send_message(msg):
+            raise RuntimeError('SMTP 拒绝收件人')
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='提取 QDjob 日志摘要并推送（统一北京时间）')
+    parser.add_argument('log_file')
+    parser.add_argument('--today-only', action='store_true', help='按实例启动的北京时间筛选今天')
+    parser.add_argument('--date', type=date.fromisoformat, help='按实例启动的北京时间筛选 YYYY-MM-DD')
+    parser.add_argument('--log-timezone', default='UTC', help='无时区标记的历史日志来源时区，默认 UTC')
+    parser.add_argument('--include-notified', action='store_true', help='只预览：包括历史已通知实例')
+    parser.add_argument('--send', action='store_true')
+    parser.add_argument('--bot-token', default=os.getenv('BOTTOKEN'))
+    parser.add_argument('--chat-id', default=os.getenv('CHATID'))
+    parser.add_argument('--alert-email', action='store_true')
+    parser.add_argument('--smtp-user', default=os.getenv('SMTP_USER'))
+    parser.add_argument('--smtp-password', default=os.getenv('SMTP_PASSWORD'))
+    parser.add_argument('--email-to', default=os.getenv('EMAIL_TO'))
+    parser.add_argument('--state-file', help='兼容旧参数；状态仍保存在日志内，不读取此文件')
+    args = parser.parse_args(argv)
+    if args.include_notified and (args.send or args.alert_email):
+        parser.error('--include-notified 只能用于本地预览')
+    target = args.date or (get_beijing_date() if args.today_only else None)
+    instances = parse_log_file(args.log_file, target, args.log_timezone)
+    if not instances:
+        print('未找到匹配的日志实例。')
+        return 0
+    failed = False
+    dry_run = not (args.send or args.alert_email)
+    attempted = 0
+    for inst in instances:
+        failures = alert_failures(inst)
+        tg_pending = 'tg' not in inst['channels']
+        email_pending = bool(failures) and 'email' not in inst['channels']
+        if dry_run:
+            if args.include_notified or tg_pending or email_pending:
+                print(format_summary(inst), '\n')
+            continue
+        for channel, needed, config, sender in (
+            ('tg', args.send and tg_pending, (args.bot_token, args.chat_id),
+             lambda: send_telegram(format_summary(inst), args.bot_token, args.chat_id)),
+            ('email', args.alert_email and email_pending, (args.smtp_user, args.smtp_password, args.email_to),
+             lambda: send_email_alert(failures, args.smtp_user, args.smtp_password, args.email_to)),
+        ):
+            if not needed:
+                continue
+            attempted += 1
+            if not all(config):
+                print(f'错误：{channel} 通知配置不完整，保留待通知状态。', file=sys.stderr)
+                failed = True
+                continue
+            try:
+                sender()
+                mark_notified(args.log_file, inst, channel, args.log_timezone)
+                print(f'{channel}: {bj_text(inst["start_time"])} 通知服务已接受并写入标记。')
+            except Exception as exc:
+                # Do not print arbitrary API exception contents: they may contain tokens or account data.
+                print(f'{channel}: {bj_text(inst["start_time"])} 发送或保存标记失败 ({type(exc).__name__})。', file=sys.stderr)
+                failed = True
+    print(f'匹配 {len(instances)} 个实例；本次尝试 {attempted} 次渠道通知。')
+    return int(failed)
+
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
