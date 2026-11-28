@@ -190,7 +190,8 @@ jobs:
         if: ${{ !cancelled() && steps.data.outcome == 'success' && steps.qdjob.outcome != 'skipped' }}
         run: |
           python3 archive_logs.py /tmp/qdjob-run/logs /tmp/qdjob-data/logs/qidian.log \
-            --timezone "$TZ" --run-id "${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            --timezone "$TZ" --run-id "${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --legacy-timezone "$LEGACY_LOG_TZ"
 
       - name: Persist raw logs before notification
         id: persist
@@ -208,8 +209,26 @@ jobs:
             git push
           fi
 
-      - name: Extract logs and notify via Telegram/Email
+      - name: Rotate weekly logs by Beijing start date
+        id: weekly
         if: ${{ !cancelled() && steps.archive.outcome == 'success' && steps.persist.outcome == 'success' }}
+        run: |
+          python3 weekly_logs.py rotate /tmp/qdjob-data/logs/qidian.log \
+            --run-id "${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" --log-timezone "$LEGACY_LOG_TZ"
+
+      - name: Persist weekly archives before notification
+        id: weekly_persist
+        if: ${{ !cancelled() && steps.weekly.outcome == 'success' }}
+        run: |
+          cd /tmp/qdjob-data
+          git add -- logs/
+          if ! git diff --cached --quiet; then
+            git commit -m "Rotate weekly logs $(date +%Y-%m-%d)"
+            git push
+          fi
+
+      - name: Extract logs and notify via Telegram/Email
+        if: ${{ !cancelled() && steps.weekly.outcome == 'success' && steps.weekly_persist.outcome == 'success' }}
         env:
           BOTTOKEN: ${{ secrets.BOTTOKEN }}
           CHATID: ${{ secrets.CHATID }}
@@ -217,12 +236,12 @@ jobs:
           SMTP_PASSWORD: ${{ secrets.SMTPPASSWORD }}
           EMAIL_TO: ${{ secrets.EMAILTO }}
         run: |
-          # 不按 UTC 或当前日期截断；所有尚未成功通知的实例均可补发。
-          python3 extract_logs.py /tmp/qdjob-data/logs/qidian.log \
+          # 扫描活动文件及受管周归档；未成功渠道可跨周补发。
+          python3 weekly_logs.py notify /tmp/qdjob-data/logs \
             --log-timezone "$LEGACY_LOG_TZ" --send --alert-email
 
       - name: Push notification markers to data repository
-        if: ${{ !cancelled() && steps.archive.outcome == 'success' && steps.persist.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.weekly.outcome == 'success' && steps.weekly_persist.outcome == 'success' }}
         run: |
           # 即使某渠道通知失败，也提交已成功渠道标记；不强制推送私有数据。
           cd /tmp/qdjob-data

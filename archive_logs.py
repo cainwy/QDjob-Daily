@@ -5,17 +5,23 @@ import re
 from pathlib import Path
 from zoneinfo import ZoneInfo
 from extract_logs import atomic_write, read_text, is_start
+from weekly_logs import find_run
 
 
-def archive_logs(source_dir, target, source_timezone, run_id):
+def archive_logs(source_dir, target, source_timezone, run_id, legacy_timezone='UTC'):
     source_dir, target = Path(source_dir), Path(target)
     ZoneInfo(source_timezone)
     if not re.fullmatch(r'[A-Za-z0-9_.-]+', run_id):
         raise ValueError('Invalid run ID')
     boundary = f'# QDJOB_RUN timezone={source_timezone} id={run_id}'
     previous = read_text(target) if target.exists() else ''
-    if boundary in previous.splitlines():
-        print('本次运行已归档，不重复追加。')
+    existing = find_run(target, run_id, legacy_timezone)
+    if existing is not None:
+        if existing.zone != source_timezone:
+            raise RuntimeError('同一运行 ID 的来源时区不一致')
+        if existing.start is None:
+            raise RuntimeError('本次运行此前仅归档了诊断日志，没有启动记录')
+        print('本次运行已归档（活动或周归档文件），不重复追加。')
         return
     # Python TimedRotatingFileHandler uses YYYY-MM-DD suffixes; chronological order is essential.
     files = sorted(p for p in source_dir.glob('qidian.log.*')
@@ -42,5 +48,6 @@ if __name__ == '__main__':
     p.add_argument('target')
     p.add_argument('--timezone', required=True)
     p.add_argument('--run-id', required=True)
+    p.add_argument('--legacy-timezone', default='UTC')
     a = p.parse_args()
-    archive_logs(a.source_dir, a.target, a.timezone, a.run_id)
+    archive_logs(a.source_dir, a.target, a.timezone, a.run_id, a.legacy_timezone)
